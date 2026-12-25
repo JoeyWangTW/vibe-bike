@@ -13,7 +13,8 @@ The ESP32 fetches:  GET http://<your-mac-ip>:8888/stats
 Response:
     {
       "date": "2026-02-27",
-      "messages": 142,
+      "userMessages": 42,
+      "assistantMessages": 100,
       "sessions": 5,
       "toolCalls": 38,
       "outputTokens": 12345
@@ -23,7 +24,7 @@ Response:
 import argparse
 import json
 import socket
-from datetime import date, timezone
+from datetime import date, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -31,91 +32,87 @@ CLAUDE_DIR = Path.home() / ".claude"
 PROJECTS_DIR = CLAUDE_DIR / "projects"
 
 
-def get_today_stats():
+def local_day(timestamp):
+    """Local calendar date of a JSONL timestamp (these are UTC, e.g. "...T01:02:03.456Z")."""
+    try:
+        return datetime.fromisoformat(timestamp.replace("Z", "+00:00")).astimezone().date()
+    except (AttributeError, ValueError):
+        return None
+
+
+def is_typed_message(entry):
+    """True for a prompt the user sent. Tool results are also logged as type "user"."""
+    if entry.get("isMeta"):
+        return False
+    content = entry.get("message", {}).get("content", [])
+    if isinstance(content, list):
+        return not any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)
+    return True
+
+
+def get_today_stats(projects_dir=PROJECTS_DIR):
     """Scan all session JSONL files for today's usage data (real-time)."""
-    today = date.today().isoformat()
-    today_prefix = today + "T"  # e.g. "2026-02-27T"
+    today = date.today()
+    midnight = datetime.combine(today, datetime.min.time()).timestamp()
 
     user_messages = 0
-    assistant_messages = 0
     tool_calls = 0
-    output_tokens = 0
     session_ids = set()
+    # A response is logged once per content block, each line repeating the usage
+    # of the whole response, so keep one token count per message id.
+    output_by_message = {}
 
-    if not PROJECTS_DIR.exists():
-        return {"date": today, "userMessages": 0, "assistantMessages": 0, "sessions": 0, "toolCalls": 0, "outputTokens": 0}
-
-    # Scan all project directories
-    for project_dir in PROJECTS_DIR.iterdir():
-        if not project_dir.is_dir():
-            continue
-
-        # Check each JSONL file in the project
-        for jsonl_file in project_dir.glob("*.jsonl"):
-            # Quick check: skip files not modified today (optimization)
-            try:
-                from datetime import datetime
-                mtime = datetime.fromtimestamp(jsonl_file.stat().st_mtime, tz=timezone.utc)
-                if mtime.date().isoformat() < today:
-                    continue
-            except Exception:
-                pass
-
-            try:
-                with open(jsonl_file) as f:
-                    for line in f:
-                        line = line.strip()
-                        if not line:
-                            continue
-
-                        # Quick string check before parsing JSON (performance)
-                        if today_prefix not in line:
-                            continue
-
-                        try:
-                            entry = json.loads(line)
-                        except json.JSONDecodeError:
-                            continue
-
-                        ts = entry.get("timestamp", "")
-                        if not ts.startswith(today_prefix):
-                            continue
-
-                        entry_type = entry.get("type", "")
-                        session_id = entry.get("sessionId", "")
-
-                        if entry_type == "assistant":
-                            msg = entry.get("message", {})
-                            usage = msg.get("usage", {})
-                            out_tok = usage.get("output_tokens", 0)
-                            output_tokens += out_tok
-                            assistant_messages += 1
-                            if session_id:
-                                session_ids.add(session_id)
-
-                            # Count tool use in assistant messages
-                            content = msg.get("content", [])
-                            if isinstance(content, list):
-                                for block in content:
-                                    if isinstance(block, dict) and block.get("type") == "tool_use":
-                                        tool_calls += 1
-
-                        elif entry_type == "user":
-                            user_messages += 1
-                            if session_id:
-                                session_ids.add(session_id)
-
-            except Exception as e:
-                # Skip files we can't read
+    for jsonl_file in projects_dir.glob("*/*.jsonl"):
+        try:
+            # Skip files not modified today (optimization)
+            if jsonl_file.stat().st_mtime < midnight:
                 continue
 
+            with open(jsonl_file, encoding="utf-8") as f:
+                for line_number, line in enumerate(f):
+                    try:
+                        entry = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(entry, dict):
+                        continue
+
+                    entry_type = entry.get("type", "")
+                    if entry_type not in ("assistant", "user"):
+                        continue
+                    if local_day(entry.get("timestamp")) != today:
+                        continue
+
+                    if entry_type == "assistant":
+                        msg = entry.get("message", {})
+                        message_id = msg.get("id") or (str(jsonl_file), line_number)
+                        out_tok = msg.get("usage", {}).get("output_tokens", 0)
+                        output_by_message[message_id] = max(out_tok, output_by_message.get(message_id, 0))
+
+                        # Count tool use in assistant messages
+                        content = msg.get("content", [])
+                        if isinstance(content, list):
+                            for block in content:
+                                if isinstance(block, dict) and block.get("type") == "tool_use":
+                                    tool_calls += 1
+                    elif is_typed_message(entry):
+                        user_messages += 1
+
+                    session_id = entry.get("sessionId", "")
+                    if session_id:
+                        session_ids.add(session_id)
+
+        except Exception:
+            # Skip files we can't read
+            continue
+
     return {
-        "date": today,
+        "date": today.isoformat(),
         "userMessages": user_messages,
-        "assistantMessages": assistant_messages,
+        "assistantMessages": len(output_by_message),
         "sessions": len(session_ids),
         "toolCalls": tool_calls,
-        "outputTokens": output_tokens,
+        "outputTokens": sum(output_by_message.values()),
     }
 
 

@@ -137,6 +137,7 @@ firmware/
 
 scripts/
   stats_server.py         # Claude Code stats HTTP bridge
+  test_stats_server.py    # Its tests: python3 scripts/test_stats_server.py
 
 3d-model/
   bike_mount.scad         # Display mount (OpenSCAD source)
